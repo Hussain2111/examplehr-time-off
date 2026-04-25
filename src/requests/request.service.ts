@@ -94,15 +94,54 @@ export class RequestService {
       throw new ConflictException(`Request is ${request.status} and cannot be approved`);
     }
 
+    const requestWithBalance = await this.requestRepo.findOne({ where: { id }, relations: ['balance'] });
+    const locationId = requestWithBalance.balance.location_id;
+
     const balance = await this.balanceService.getByEmployeeAndLocation(
       request.employee_id,
-      (await this.requestRepo.findOne({ where: { id }, relations: ['balance'] })).balance.location_id,
+      locationId,
     );
 
-    // Deduct balance locally
-    await this.balanceService.deductBalance(balance, request.days_requested, `request:${id}`);
+    // Use HCM real-time API to verify current balance before approving.
+    // Local balance is a cache and may have drifted since the request was submitted
+    // (e.g. a work anniversary bonus or year-end reset happened in HCM independently).
+    // This is the defensive check the brief requires.
+    try {
+      const hcmBalance = await this.hcmClient.getBalance(request.employee_id, locationId);
 
-    // Mark approved
+      if (hcmBalance.availableDays < request.days_requested) {
+        throw new UnprocessableEntityException(
+          `HCM balance insufficient for approval. HCM shows ${hcmBalance.availableDays} available, request requires ${request.days_requested}`,
+        );
+      }
+
+      // If HCM balance differs from local cache, sync first then deduct
+      if (hcmBalance.availableDays !== balance.available_days) {
+        this.logger.warn(
+          `Balance drift detected for employee ${request.employee_id} at ${locationId}. ` +
+          `Local: ${balance.available_days}, HCM: ${hcmBalance.availableDays}. Syncing before approval.`,
+        );
+        await this.balanceService.applyBatchSync([{
+          employeeId: request.employee_id,
+          locationId,
+          availableDays: hcmBalance.availableDays,
+          usedDays: hcmBalance.usedDays,
+          syncType: 'pre_approval_sync',
+          triggeredBy: `approve:${id}`,
+        }]);
+        const synced = await this.balanceService.getByEmployeeAndLocation(request.employee_id, locationId);
+        await this.balanceService.deductBalance(synced, request.days_requested, `request:${id}`);
+      } else {
+        await this.balanceService.deductBalance(balance, request.days_requested, `request:${id}`);
+      }
+    } catch (error) {
+      if (error instanceof UnprocessableEntityException) throw error;
+      // HCM temporarily unavailable — fall back to local balance with a warning.
+      // The brief acknowledges HCM may not always be available.
+      this.logger.warn(`HCM getBalance unavailable during approval, using local balance: ${error.message}`);
+      await this.balanceService.deductBalance(balance, request.days_requested, `request:${id}`);
+    }
+
     request.status = RequestStatus.APPROVED;
     return this.requestRepo.save(request);
   }

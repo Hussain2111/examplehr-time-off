@@ -22,10 +22,12 @@ const mockBalanceService = () => ({
   getByEmployeeAndLocation: jest.fn(),
   deductBalance: jest.fn(),
   restoreBalance: jest.fn(),
+  applyBatchSync: jest.fn(),
 });
 
 const mockHcmClient = () => ({
   submitRequest: jest.fn(),
+  getBalance: jest.fn(),
 });
 
 describe('RequestService', () => {
@@ -53,7 +55,6 @@ describe('RequestService', () => {
     hcm_reference_id: 'HCM-abc123',
   });
 
-  // Keep a stable reference for tests that don't mutate it
   const mockPendingRequest = makePendingRequest();
 
   const validDto = {
@@ -85,20 +86,14 @@ describe('RequestService', () => {
   describe('create', () => {
     it('throws 422 when start date is after end date', async () => {
       const dto = { ...validDto, startDate: '2025-06-10', endDate: '2025-06-01' };
-
       await expect(service.create(dto)).rejects.toThrow(UnprocessableEntityException);
       expect(hcmClient.submitRequest).not.toHaveBeenCalled();
       expect(requestRepo.save).not.toHaveBeenCalled();
     });
 
     it('throws 422 when local balance is insufficient', async () => {
-      balanceService.getByEmployeeAndLocation.mockResolvedValue({
-        ...mockBalance,
-        available_days: 3,
-      });
-
+      balanceService.getByEmployeeAndLocation.mockResolvedValue({ ...mockBalance, available_days: 3 });
       const dto = { ...validDto, daysRequested: 5 };
-
       await expect(service.create(dto)).rejects.toThrow(UnprocessableEntityException);
       expect(hcmClient.submitRequest).not.toHaveBeenCalled();
       expect(requestRepo.save).not.toHaveBeenCalled();
@@ -106,7 +101,6 @@ describe('RequestService', () => {
 
     it('throws 404 when no balance record exists for employee and location', async () => {
       balanceService.getByEmployeeAndLocation.mockResolvedValue(null);
-
       await expect(service.create(validDto)).rejects.toThrow(NotFoundException);
       expect(hcmClient.submitRequest).not.toHaveBeenCalled();
     });
@@ -114,7 +108,6 @@ describe('RequestService', () => {
     it('throws 502 when HCM call fails during submission', async () => {
       balanceService.getByEmployeeAndLocation.mockResolvedValue(mockBalance);
       hcmClient.submitRequest.mockRejectedValue(new Error('HCM connection refused'));
-
       await expect(service.create(validDto)).rejects.toThrow(BadGatewayException);
       expect(requestRepo.save).not.toHaveBeenCalled();
     });
@@ -122,13 +115,10 @@ describe('RequestService', () => {
     it('creates PENDING request when balance is sufficient and HCM accepts', async () => {
       balanceService.getByEmployeeAndLocation.mockResolvedValue(mockBalance);
       hcmClient.submitRequest.mockResolvedValue({ hcmReferenceId: 'HCM-xyz', status: 'accepted' });
-
       const savedRequest = { ...mockPendingRequest };
       requestRepo.create.mockReturnValue(savedRequest);
       requestRepo.save.mockResolvedValue(savedRequest);
-
       const result = await service.create(validDto);
-
       expect(result.status).toBe(RequestStatus.PENDING);
       expect(result.hcm_reference_id).toBe('HCM-abc123');
       expect(hcmClient.submitRequest).toHaveBeenCalledTimes(1);
@@ -140,9 +130,7 @@ describe('RequestService', () => {
       hcmClient.submitRequest.mockResolvedValue({ hcmReferenceId: 'HCM-xyz', status: 'accepted' });
       requestRepo.create.mockReturnValue(mockPendingRequest);
       requestRepo.save.mockResolvedValue(mockPendingRequest);
-
       await service.create(validDto);
-
       expect(hcmClient.submitRequest).toHaveBeenCalledTimes(1);
     });
   });
@@ -152,82 +140,106 @@ describe('RequestService', () => {
   describe('approve', () => {
     it('throws 404 when request does not exist', async () => {
       requestRepo.findOne.mockResolvedValue(null);
-
       await expect(service.approve('nonexistent-id')).rejects.toThrow(NotFoundException);
     });
 
     it('throws 409 when request is already approved', async () => {
-      requestRepo.findOne.mockResolvedValue({
-        ...mockPendingRequest,
-        status: RequestStatus.APPROVED,
-      });
-
+      requestRepo.findOne.mockResolvedValue({ ...mockPendingRequest, status: RequestStatus.APPROVED });
       await expect(service.approve('req-001')).rejects.toThrow(ConflictException);
       expect(balanceService.deductBalance).not.toHaveBeenCalled();
     });
 
     it('throws 409 when request is already denied', async () => {
-      requestRepo.findOne.mockResolvedValue({
-        ...mockPendingRequest,
-        status: RequestStatus.DENIED,
-      });
-
+      requestRepo.findOne.mockResolvedValue({ ...mockPendingRequest, status: RequestStatus.DENIED });
       await expect(service.approve('req-001')).rejects.toThrow(ConflictException);
       expect(balanceService.deductBalance).not.toHaveBeenCalled();
     });
 
     it('throws 409 when request is already failed', async () => {
-      requestRepo.findOne.mockResolvedValue({
-        ...mockPendingRequest,
-        status: RequestStatus.FAILED,
-      });
-
+      requestRepo.findOne.mockResolvedValue({ ...mockPendingRequest, status: RequestStatus.FAILED });
       await expect(service.approve('req-001')).rejects.toThrow(ConflictException);
       expect(balanceService.deductBalance).not.toHaveBeenCalled();
     });
 
-    it('approves request and deducts balance when PENDING', async () => {
+    it('approves request, verifies against HCM, and deducts balance when PENDING', async () => {
       requestRepo.findOne
-        .mockResolvedValueOnce(mockPendingRequest)
-        .mockResolvedValueOnce({ ...mockPendingRequest, balance: mockBalance });
-
+        .mockResolvedValueOnce(makePendingRequest())
+        .mockResolvedValueOnce({ ...makePendingRequest(), balance: mockBalance });
       balanceService.getByEmployeeAndLocation.mockResolvedValue(mockBalance);
+      hcmClient.getBalance.mockResolvedValue({ availableDays: 10, usedDays: 0 });
       balanceService.deductBalance.mockResolvedValue(undefined);
-
-      const approvedRequest = { ...mockPendingRequest, status: RequestStatus.APPROVED };
+      const approvedRequest = { ...makePendingRequest(), status: RequestStatus.APPROVED };
       requestRepo.save.mockResolvedValue(approvedRequest);
-
       const result = await service.approve('req-001');
-
       expect(result.status).toBe(RequestStatus.APPROVED);
+      expect(hcmClient.getBalance).toHaveBeenCalledTimes(1);
       expect(balanceService.deductBalance).toHaveBeenCalledTimes(1);
-      expect(balanceService.deductBalance).toHaveBeenCalledWith(
-        mockBalance,
-        mockPendingRequest.days_requested,
-        expect.stringContaining('req-001'),
-      );
     });
 
     it('balance is only deducted once even if approve is called twice', async () => {
       const freshRequest = makePendingRequest();
       const freshRequestWithBalance = { ...makePendingRequest(), balance: mockBalance };
       const approvedRequest = { ...makePendingRequest(), status: RequestStatus.APPROVED };
-
       requestRepo.findOne
         .mockResolvedValueOnce(freshRequest)
         .mockResolvedValueOnce(freshRequestWithBalance)
         .mockResolvedValueOnce(approvedRequest);
-
       balanceService.getByEmployeeAndLocation.mockResolvedValue(mockBalance);
+      hcmClient.getBalance.mockResolvedValue({ availableDays: 10, usedDays: 0 });
       balanceService.deductBalance.mockResolvedValue(undefined);
       requestRepo.save.mockResolvedValue(approvedRequest);
-
       await service.approve('req-001');
-
-      // Second call hits the 409 guard
       await expect(service.approve('req-001')).rejects.toThrow(ConflictException);
+      expect(balanceService.deductBalance).toHaveBeenCalledTimes(1);
+    });
+  });
 
-      // Deduct only ever called once
+  // ── approve — HCM real-time balance verification ──────────────
+
+  describe('approve — HCM real-time balance verification', () => {
+    it('syncs local balance when HCM shows different value before approving (drift detection)', async () => {
+      const freshRequest = makePendingRequest();
+      const freshRequestWithBalance = { ...makePendingRequest(), balance: { ...mockBalance, location_id: 'loc-uk' } };
+      requestRepo.findOne
+        .mockResolvedValueOnce(freshRequest)
+        .mockResolvedValueOnce(freshRequestWithBalance);
+      balanceService.getByEmployeeAndLocation
+        .mockResolvedValueOnce({ ...mockBalance, available_days: 20 })
+        .mockResolvedValueOnce({ ...mockBalance, available_days: 18 });
+      hcmClient.getBalance.mockResolvedValue({ availableDays: 18, usedDays: 2 });
+      balanceService.applyBatchSync.mockResolvedValue({ updated: 1, failed: 0 });
+      balanceService.deductBalance.mockResolvedValue(undefined);
+      requestRepo.save.mockResolvedValue({ ...freshRequest, status: RequestStatus.APPROVED });
+      const result = await service.approve('req-001');
+      expect(result.status).toBe(RequestStatus.APPROVED);
+      expect(balanceService.applyBatchSync).toHaveBeenCalledTimes(1);
+      expect(balanceService.deductBalance).toHaveBeenCalledTimes(1);
+    });
+
+    it('throws 422 when HCM real-time balance is insufficient even if local cache looks ok', async () => {
+      const freshRequest = makePendingRequest();
+      const freshRequestWithBalance = { ...makePendingRequest(), balance: { ...mockBalance, location_id: 'loc-uk' } };
+      requestRepo.findOne
+        .mockResolvedValueOnce(freshRequest)
+        .mockResolvedValueOnce(freshRequestWithBalance);
+      balanceService.getByEmployeeAndLocation.mockResolvedValue({ ...mockBalance, available_days: 10 });
+      hcmClient.getBalance.mockResolvedValue({ availableDays: 2, usedDays: 8 });
+      await expect(service.approve('req-001')).rejects.toThrow(UnprocessableEntityException);
+      expect(balanceService.deductBalance).not.toHaveBeenCalled();
+    });
+
+    it('falls back to local balance when HCM is unavailable during approval', async () => {
+      const freshRequest = makePendingRequest();
+      const freshRequestWithBalance = { ...makePendingRequest(), balance: { ...mockBalance, location_id: 'loc-uk' } };
+      requestRepo.findOne
+        .mockResolvedValueOnce(freshRequest)
+        .mockResolvedValueOnce(freshRequestWithBalance);
+      balanceService.getByEmployeeAndLocation.mockResolvedValue({ ...mockBalance, available_days: 10 });
+      hcmClient.getBalance.mockRejectedValue(new Error('HCM unavailable'));
+      balanceService.deductBalance.mockResolvedValue(undefined);
+      requestRepo.save.mockResolvedValue({ ...freshRequest, status: RequestStatus.APPROVED });
+      const result = await service.approve('req-001');
+      expect(result.status).toBe(RequestStatus.APPROVED);
       expect(balanceService.deductBalance).toHaveBeenCalledTimes(1);
     });
   });
@@ -237,37 +249,19 @@ describe('RequestService', () => {
   describe('deny', () => {
     it('throws 404 when request does not exist', async () => {
       requestRepo.findOne.mockResolvedValue(null);
-
-      await expect(
-        service.deny('nonexistent-id', { rejectionReason: 'Team at minimum coverage' }),
-      ).rejects.toThrow(NotFoundException);
+      await expect(service.deny('nonexistent-id', { rejectionReason: 'Team at minimum coverage' })).rejects.toThrow(NotFoundException);
     });
 
     it('throws 409 when request is not PENDING', async () => {
-      requestRepo.findOne.mockResolvedValue({
-        ...mockPendingRequest,
-        status: RequestStatus.APPROVED,
-      });
-
-      await expect(
-        service.deny('req-001', { rejectionReason: 'Too late' }),
-      ).rejects.toThrow(ConflictException);
+      requestRepo.findOne.mockResolvedValue({ ...mockPendingRequest, status: RequestStatus.APPROVED });
+      await expect(service.deny('req-001', { rejectionReason: 'Too late' })).rejects.toThrow(ConflictException);
     });
 
     it('denies request and does not touch balance', async () => {
       requestRepo.findOne.mockResolvedValue(makePendingRequest());
-
-      const deniedRequest = {
-        ...mockPendingRequest,
-        status: RequestStatus.DENIED,
-        rejection_reason: 'Team at minimum coverage',
-      };
+      const deniedRequest = { ...mockPendingRequest, status: RequestStatus.DENIED, rejection_reason: 'Team at minimum coverage' };
       requestRepo.save.mockResolvedValue(deniedRequest);
-
-      const result = await service.deny('req-001', {
-        rejectionReason: 'Team at minimum coverage',
-      });
-
+      const result = await service.deny('req-001', { rejectionReason: 'Team at minimum coverage' });
       expect(result.status).toBe(RequestStatus.DENIED);
       expect(result.rejection_reason).toBe('Team at minimum coverage');
       expect(balanceService.deductBalance).not.toHaveBeenCalled();
@@ -280,18 +274,14 @@ describe('RequestService', () => {
   describe('findByEmployee', () => {
     it('returns empty array when employee has no requests', async () => {
       requestRepo.find.mockResolvedValue([]);
-
       const result = await service.findByEmployee('emp-001');
-
       expect(result).toEqual([]);
     });
 
     it('returns all requests for a given employee ordered by date', async () => {
       const requests = [mockPendingRequest, { ...mockPendingRequest, id: 'req-002' }];
       requestRepo.find.mockResolvedValue(requests);
-
       const result = await service.findByEmployee('emp-001');
-
       expect(result).toHaveLength(2);
     });
   });

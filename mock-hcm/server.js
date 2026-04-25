@@ -110,9 +110,8 @@ app.post('/hcm/requests', (req, res) => {
     });
   }
 
-  // HCM deducts the balance on its side
-  balance.availableDays -= daysRequested;
-  balance.usedDays += daysRequested;
+  // HCM accepts the request but does NOT deduct on submission.
+  // Deduction happens on approval. Submission is a reservation, not a deduction.
 
   const hcmReferenceId = `HCM-${uuidv4()}`;
   res.status(201).json({ hcmReferenceId, status: 'accepted' });
